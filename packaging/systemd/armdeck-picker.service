@@ -1,0 +1,30 @@
+[Unit]
+Description=ArmDeck pre-SDDM session picker
+Documentation=file:/usr/share/doc/armdeck-picker/README
+After=systemd-user-sessions.service armdeck-steam-unpack.service
+Before=sddm.service
+# Wait for the first-boot Steam unpack: it writes progress straight to
+# /dev/fb0 and would otherwise overwrite the picker's KMSDRM frame.
+Wants=sddm.service armdeck-steam-unpack.service
+Conflicts=getty@tty1.service
+ConditionPathExists=/dev/tty1
+
+[Service]
+Type=oneshot
+# Do not let systemd open /dev/tty1 before exec.  On MT6785 first boot the
+# tty/VT path can block before the picker reaches main(), producing no logs
+# and a MemoryPeak of only a few hundred KiB.  SDL KMSDRM/evdev tolerates a
+# missing controlling terminal; the picker uses gamepad/touch input.
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Environment=SDL_VIDEODRIVER=kmsdrm
+Environment=SDL_JOYSTICK_HIDAPI=0
+ExecStart=/usr/bin/armdeck-picker
+# SDDM is pulled in by Wants= above and ordered after this oneshot unit, so
+# it starts when the picker exits.  Do not start it from ExecStopPost: that
+# creates a cycle with Before=sddm.service on first boot.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
