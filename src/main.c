@@ -117,6 +117,10 @@ static Uint32 g_input_enable_at;
 static bool g_startup_input_logged;
 static int g_startup_ignored_count;
 
+/* Zero-session error screen: any ready input or the auto-exit timer ends it. */
+static bool g_error_mode;
+static Uint32 g_error_start_ms;
+
 static void log_startup_ignored(const char *what)
 {
     if (g_startup_ignored_count++ >= 16) return;
@@ -140,6 +144,15 @@ static void on_signal(int sig)
 static bool input_ready(void)
 {
     return (Sint32)(SDL_GetTicks() - g_input_enable_at) >= 0;
+}
+
+static void exit_error_screen(const char *trigger)
+{
+    if (!g_error_mode) return;
+    fprintf(stderr, "[armdeck-picker] no-sessions exit trigger=%s\n",
+            trigger ? trigger : "unknown");
+    g_exit_code = 2;
+    g_running = false;
 }
 
 static unsigned input_guard_ms(void)
@@ -812,6 +825,14 @@ static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     }
 }
 
+static void clear_pointer_state(void)
+{
+    g_pointer_pressed = false;
+    g_pointer_latched = false;
+    g_pointer_dragged = false;
+    g_pointer_valid = false;
+}
+
 static void set_pointer(int x, int y, bool pressed)
 {
     /* SDL reports physical window coordinates. Map them back to the logical
@@ -981,7 +1002,7 @@ static void update_user_label(void)
 
 static void update_footer(void)
 {
-    if (!g_status) return;
+    if (!g_status || g_error_mode) return;
     const char *start = "B";       /* physical east: Xbox B */
     const char *defstart = "A";    /* physical south: Xbox A */
     const char *userm = "X";       /* physical west: Xbox X */
@@ -1407,6 +1428,7 @@ static void handle_default(const char *trigger)
 
 static void switch_tab(PickerTab tab, const char *trigger)
 {
+    if (g_error_mode) return;
     if (tab < 0 || tab >= TAB_COUNT) return;
     if (g_user_menu_open) {
         fprintf(stderr, "[armdeck-picker] tab switch ignored while user menu open\n");
@@ -2548,8 +2570,12 @@ static void handle_finger(SDL_TouchFingerEvent *f, bool down, bool motion)
     else if (!motion)
         fprintf(stderr, "[armdeck-picker] finger up raw=%.3f,%.3f phys=%d,%d\n",
                 f->x, f->y, (int)x, (int)y);
-    set_pointer((int)x, (int)y, down || motion);
-    if (!motion && !down) g_pointer_pressed = false;
+    if (down)
+        set_pointer((int)x, (int)y, true);
+    else if (motion)
+        set_pointer((int)x, (int)y, g_pointer_pressed);
+    else
+        set_pointer((int)x, (int)y, false);
 }
 
 static void log_controller_button(SDL_ControllerButtonEvent *b, bool down)
@@ -2655,6 +2681,10 @@ static void pump_events(void)
                 log_startup_ignored(what);
                 break;
             }
+            if (g_error_mode) {
+                exit_error_screen("key");
+                break;
+            }
             if (g_user_menu_open) {
                 modal_key(&e.key);
                 break;
@@ -2663,16 +2693,24 @@ static void pump_events(void)
             handle_key(&e.key);
             break;
         case SDL_MOUSEMOTION:
-            if (!input_ready()) break;
+            if (!input_ready()) {
+                clear_pointer_state();
+                break;
+            }
+            if (g_error_mode) break;
             if (!g_user_menu_open) note_user_input("mouse-motion");
-            if (g_pointer_pressed || (e.motion.state & SDL_BUTTON_LMASK))
-                set_pointer(e.motion.x, e.motion.y, true);
-            else
-                set_pointer(e.motion.x, e.motion.y, false);
+            /* Only a fresh button-down/touch-down after the startup guard may
+             * start a press; held motion must not synthesize one. */
+            set_pointer(e.motion.x, e.motion.y, g_pointer_pressed);
             break;
         case SDL_MOUSEBUTTONDOWN:
             if (!input_ready()) {
+                clear_pointer_state();
                 log_startup_ignored("mouse button down");
+                break;
+            }
+            if (g_error_mode) {
+                exit_error_screen("mouse-button");
                 break;
             }
             if (!g_user_menu_open) note_user_input("mouse-button");
@@ -2680,26 +2718,43 @@ static void pump_events(void)
                 set_pointer(e.button.x, e.button.y, true);
             break;
         case SDL_MOUSEBUTTONUP:
-            if (!input_ready()) break;
+            if (!input_ready()) {
+                clear_pointer_state();
+                break;
+            }
+            if (g_error_mode) break;
             if (!g_user_menu_open) note_user_input("mouse-button");
             if (e.button.button == SDL_BUTTON_LEFT)
                 set_pointer(e.button.x, e.button.y, false);
             break;
         case SDL_FINGERDOWN:
             if (!input_ready()) {
+                clear_pointer_state();
                 log_startup_ignored("finger down");
+                break;
+            }
+            if (g_error_mode) {
+                exit_error_screen("touch");
                 break;
             }
             if (!g_user_menu_open) note_user_input("touch");
             handle_finger(&e.tfinger, true, false);
             break;
         case SDL_FINGERMOTION:
-            if (!input_ready()) break;
+            if (!input_ready()) {
+                clear_pointer_state();
+                break;
+            }
+            if (g_error_mode) break;
             if (!g_user_menu_open) note_user_input("touch");
             handle_finger(&e.tfinger, false, true);
             break;
         case SDL_FINGERUP:
-            if (!input_ready()) break;
+            if (!input_ready()) {
+                clear_pointer_state();
+                break;
+            }
+            if (g_error_mode) break;
             handle_finger(&e.tfinger, false, false);
             break;
         case SDL_CONTROLLERBUTTONDOWN:
@@ -2718,6 +2773,10 @@ static void pump_events(void)
                 log_startup_ignored(what);
                 break;
             }
+            if (g_error_mode) {
+                exit_error_screen("controller-button");
+                break;
+            }
             if (g_user_menu_open) {
                 modal_controller_button(&e.cbutton);
                 break;
@@ -2733,6 +2792,7 @@ static void pump_events(void)
             log_controller_axis(&e.caxis);
             if (!controller_is_primary(e.caxis.which)) break;
             if (!input_ready()) break;
+            if (g_error_mode) break;
             if (g_user_menu_open) {
                 if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)
                     handle_controller_axis(&e.caxis);
@@ -2759,6 +2819,10 @@ static void pump_events(void)
                 log_startup_ignored(what);
                 break;
             }
+            if (g_error_mode) {
+                exit_error_screen("joystick-button");
+                break;
+            }
             if (g_user_menu_open) {
                 modal_raw_button(e.jbutton.button);
                 break;
@@ -2778,6 +2842,7 @@ static void pump_events(void)
                     (int)e.jaxis.which, e.jaxis.axis, e.jaxis.value);
             if (controller_instance_open(e.jaxis.which)) break;
             if (!input_ready()) break;
+            if (g_error_mode) break;
             if (g_user_menu_open) {
                 if (e.jaxis.axis == 1)
                     handle_raw_axis(&e.jaxis);
@@ -2793,6 +2858,7 @@ static void pump_events(void)
                     (int)e.jhat.which, e.jhat.hat, e.jhat.value);
             if (controller_instance_open(e.jhat.which)) break;
             if (!input_ready()) break;
+            if (g_error_mode) break;
             if (g_user_menu_open) {
                 handle_raw_hat(e.jhat.value);
                 break;
@@ -3043,19 +3109,34 @@ int main(int argc, char **argv)
         g_ui_built = true;
         g_input_enable_at = SDL_GetTicks() + input_guard_ms();
         g_exit_code = 2;
-        /* No sessions: keep the error screen visible. Do not auto-exit and do
-         * not run a countdown. A key press exits with status 2. */
+        g_error_mode = true;
+        g_error_start_ms = SDL_GetTicks();
+        fprintf(stderr,
+                "[armdeck-picker] no sessions: error screen auto-exit=%d ms guard=%u ms\n",
+                ERROR_AUTO_EXIT_MS, input_guard_ms());
+        /* No sessions: show the error screen; any ready key, controller
+         * button, click or touch exits with status 2, otherwise auto-exit
+         * after ERROR_AUTO_EXIT_MS. Do not run a countdown. */
         while (g_running) {
             pump_events();
-            poll_stick_repeat();
+            if (!g_running) break;
+            if ((Uint32)(SDL_GetTicks() - g_error_start_ms) >= ERROR_AUTO_EXIT_MS) {
+                fprintf(stderr,
+                        "[armdeck-picker] no-sessions auto-exit after %d ms\n",
+                        ERROR_AUTO_EXIT_MS);
+                g_exit_code = 2;
+                g_running = false;
+                break;
+            }
             lv_timer_handler();
             present_frame();
             SDL_Delay(16);
         }
-        fprintf(stderr, "[armdeck-picker] exiting code=%d signal=%d\n",
+        fprintf(stderr, "[armdeck-picker] exiting code=%d signal=%d reason=no-sessions\n",
                 g_exit_code, (int)g_signal_received);
+        int code = g_exit_code;
         teardown();
-        return 2;
+        return code;
     }
 
     build_picker_ui();

@@ -32,8 +32,10 @@ typedef struct {
 
 /* Scan the system and per-user wayland-sessions/xsessions directories.
  * Hidden and NoDisplay entries are skipped, as are entries whose TryExec is
- * not runnable. Duplicate desktop ids keep the first (user) entry. The result
- * is sorted Wayland first, then X11, alphabetically by display name. */
+ * not runnable. Desktop ids are resolved by precedence first: a user entry
+ * masks a system entry with the same id even when the user entry is hidden,
+ * NoDisplay, has an unavailable TryExec, or cannot be parsed. The result is
+ * sorted Wayland first, then X11, alphabetically by display name. */
 void session_list_discover(SessionList *list);
 void session_list_free(SessionList *list);
 
@@ -42,10 +44,9 @@ int session_list_default_index(const SessionList *list);
 
 const char *session_type_name(SessionType type);
 
-/* Resolve the user SDDM should log in: TAIJI_PICKER_USER, then
- * /etc/armdeck-picker.conf User= (or the legacy
- * /etc/taiji/session-picker.conf), then the first regular account, then
- * "armdeck". Returns a malloc'd string. */
+/* Resolve the user SDDM should log in: TAIJI_PICKER_USER, then User= from
+ * <config-dir>/armdeck-picker.conf (or legacy <config-dir>/taiji/session-picker.conf),
+ * then the first regular account, then "armdeck". Returns a malloc'd string. */
 char *picker_target_user(void);
 
 typedef struct {
@@ -59,12 +60,12 @@ void picker_list_users(UserList *list);
 void picker_user_list_free(UserList *list);
 
 /* Config dir from TAIJI_PICKER_CONF_DIR, else /etc. The autologin drop-in is
- * written to <dir>/sddm.conf.d/10-taiji-autologin.conf. Returns malloc'd. */
+ * written to <dir>/sddm.conf.d/10-armdeck-autologin.conf. Returns malloc'd. */
 char *picker_config_dir(void);
 
 /* Auto-start timeout in seconds: TAIJI_PICKER_TIMEOUT, then Timeout= in
- * /etc/armdeck-picker.conf (legacy /etc/taiji/session-picker.conf), then 5.
- * 0 disables the countdown. */
+ * <config-dir>/armdeck-picker.conf (legacy <config-dir>/taiji/session-picker.conf),
+ * then 15. 0 disables the countdown. */
 int picker_config_timeout(void);
 
 /* Path used for Timeout= persistence: <config-dir>/armdeck-picker.conf. */

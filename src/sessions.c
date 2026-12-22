@@ -122,11 +122,38 @@ static bool executable_available(const char *try_exec)
     return ok;
 }
 
-static bool list_contains_id(const SessionList *list, const char *id)
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+} IdSet;
+
+static bool idset_contains(const IdSet *set, const char *id)
 {
-    for (int i = 0; i < list->count; i++)
-        if (strcmp(list->items[i].id, id) == 0) return true;
+    for (int i = 0; i < set->count; i++)
+        if (strcmp(set->items[i], id) == 0) return true;
     return false;
+}
+
+static void idset_add(IdSet *set, const char *id)
+{
+    if (set->count == set->cap) {
+        int cap = set->cap ? set->cap * 2 : 16;
+        char **items = realloc(set->items, (size_t)cap * sizeof(*items));
+        if (!items) return;
+        set->items = items;
+        set->cap = cap;
+    }
+    char *copy = dup_str(id);
+    if (!copy) return;
+    set->items[set->count++] = copy;
+}
+
+static void idset_free(IdSet *set)
+{
+    for (int i = 0; i < set->count; i++) free(set->items[i]);
+    free(set->items);
+    memset(set, 0, sizeof(*set));
 }
 
 static void list_push(SessionList *list, const Session *session)
@@ -218,7 +245,8 @@ static bool parse_desktop_file(const char *path, SessionType type,
     return true;
 }
 
-static void scan_directory(SessionList *list, const char *dir, SessionType type)
+static void scan_directory(SessionList *list, IdSet *seen, const char *dir,
+                           SessionType type)
 {
     DIR *d = opendir(dir);
     if (!d) return;
@@ -236,7 +264,13 @@ static void scan_directory(SessionList *list, const char *dir, SessionType type)
         if (id_len >= sizeof(id)) continue;
         memcpy(id, entry->d_name, id_len);
         id[id_len] = '\0';
-        if (list_contains_id(list, id)) continue;
+        if (idset_contains(seen, id)) continue;
+
+        /* Desktop-file precedence is decided by ID before parsing: a
+         * higher-priority entry masks lower-priority files with the same ID
+         * even when it is Hidden=true, NoDisplay=true, has an unavailable
+         * TryExec, or cannot be parsed. */
+        idset_add(seen, id);
 
         char path[PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
@@ -259,6 +293,7 @@ static int session_cmp(const void *a, const void *b)
 void session_list_discover(SessionList *list)
 {
     memset(list, 0, sizeof(*list));
+    IdSet seen = {0};
 
     char *home = home_dir();
     char user_sessions[PATH_MAX];
@@ -268,19 +303,20 @@ void session_list_discover(SessionList *list)
     if (have_home) {
         snprintf(user_sessions, sizeof(user_sessions),
                  "%s/.local/share/wayland-sessions", home);
-        scan_directory(list, user_sessions, SESSION_TYPE_WAYLAND);
+        scan_directory(list, &seen, user_sessions, SESSION_TYPE_WAYLAND);
         snprintf(user_sessions, sizeof(user_sessions),
                  "%s/.local/share/xsessions", home);
-        scan_directory(list, user_sessions, SESSION_TYPE_X11);
+        scan_directory(list, &seen, user_sessions, SESSION_TYPE_X11);
     }
 
-    scan_directory(list, "/usr/share/wayland-sessions", SESSION_TYPE_WAYLAND);
-    scan_directory(list, "/usr/share/xsessions", SESSION_TYPE_X11);
+    scan_directory(list, &seen, "/usr/share/wayland-sessions", SESSION_TYPE_WAYLAND);
+    scan_directory(list, &seen, "/usr/share/xsessions", SESSION_TYPE_X11);
 
     /* Some distributions also use the local prefixes. */
-    scan_directory(list, "/usr/local/share/wayland-sessions", SESSION_TYPE_WAYLAND);
-    scan_directory(list, "/usr/local/share/xsessions", SESSION_TYPE_X11);
+    scan_directory(list, &seen, "/usr/local/share/wayland-sessions", SESSION_TYPE_WAYLAND);
+    scan_directory(list, &seen, "/usr/local/share/xsessions", SESSION_TYPE_X11);
     free(home);
+    idset_free(&seen);
 
     if (list->count > 1)
         qsort(list->items, (size_t)list->count, sizeof(*list->items), session_cmp);
@@ -304,19 +340,39 @@ const char *session_type_name(SessionType type)
     return type == SESSION_TYPE_WAYLAND ? "Wayland" : "X11";
 }
 
+/* Config files inside the authoritative config directory. TAIJI_PICKER_CONF_DIR
+ * replaces the /etc prefix, including for the legacy path. */
+static int picker_config_paths(char **out, int max)
+{
+    char *dir = picker_config_dir();
+    if (!dir) return 0;
+    static const char *rels[] = {
+        "armdeck-picker.conf",
+        "taiji/session-picker.conf",
+    };
+    int count = 0;
+    for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]) && count < max; i++) {
+        size_t size = strlen(dir) + strlen(rels[i]) + 2;
+        char *path = malloc(size);
+        if (!path) continue;
+        snprintf(path, size, "%s/%s", dir, rels[i]);
+        out[count++] = path;
+    }
+    free(dir);
+    return count;
+}
+
 char *picker_target_user(void)
 {
     const char *env = getenv("TAIJI_PICKER_USER");
     if (env && *env) return dup_str(env);
 
-    size_t len = 0;
-    static const char *config_paths[] = {
-        "/etc/armdeck-picker.conf",
-        "/etc/taiji/session-picker.conf",
-        NULL,
-    };
-    for (int i = 0; config_paths[i]; i++) {
-        char *conf = read_text_file(config_paths[i], &len);
+    char *paths[2] = { NULL, NULL };
+    int path_count = picker_config_paths(paths, 2);
+    for (int i = 0; i < path_count; i++) {
+        size_t len = 0;
+        char *conf = read_text_file(paths[i], &len);
+        (void)len;
         if (!conf) continue;
         char *save = NULL;
         for (char *line = strtok_r(conf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
@@ -327,12 +383,14 @@ char *picker_target_user(void)
                 if (*user) {
                     char *out = dup_str(user);
                     free(conf);
+                    for (int j = 0; j < path_count; j++) free(paths[j]);
                     return out;
                 }
             }
         }
         free(conf);
     }
+    for (int i = 0; i < path_count; i++) free(paths[i]);
 
     struct passwd *pw;
     setpwent();
@@ -441,12 +499,9 @@ int picker_config_timeout(void)
         if (parse_timeout_value(env, &value)) return value;
     }
 
-    const char *paths[3];
-    char *primary = picker_timeout_config_path();
-    paths[0] = primary;
-    paths[1] = "/etc/taiji/session-picker.conf";
-    paths[2] = NULL;
-    for (int i = 0; paths[i]; i++) {
+    char *paths[2] = { NULL, NULL };
+    int path_count = picker_config_paths(paths, 2);
+    for (int i = 0; i < path_count; i++) {
         size_t len = 0;
         char *conf = read_text_file(paths[i], &len);
         (void)len;
@@ -460,13 +515,13 @@ int picker_config_timeout(void)
             char *v = trim_in_place(s + 8);
             if (parse_timeout_value(v, &value)) {
                 free(conf);
-                free(primary);
+                for (int j = 0; j < path_count; j++) free(paths[j]);
                 return value;
             }
         }
         free(conf);
     }
-    free(primary);
+    for (int i = 0; i < path_count; i++) free(paths[i]);
     return 15;
 }
 

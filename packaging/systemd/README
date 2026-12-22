@@ -15,9 +15,11 @@ It exits immediately after writing that file. The systemd unit is ordered
 `Before=sddm.service` and `Wants=sddm.service`, so SDDM starts as soon as the
 picker releases the display.
 
-The unit is installed **disabled**. Its `ExecStopPost` starts
-`sddm.service` even if the picker crashes, is cancelled with Ctrl+C, or exits
-without a selection, so the console is not left black.
+The unit is installed **disabled**. It uses `Type=oneshot` with
+`Before=sddm.service` and `Wants=sddm.service` (and intentionally no
+`ExecStopPost`): SDDM is pulled in by the unit's `Wants=` and starts once the
+picker exits, whether after a selection, the no-session error screen, or a
+crash, so the console is not left black.
 
 The picker bundles `TaijiCJK.ttf` (`/usr/share/armdeck-picker/TaijiCJK.ttf`)
 and also searches `/usr/share/taiji/assets/fonts/` and the system Noto CJK
@@ -67,18 +69,24 @@ Controls
 * Physical west face button (Switch Y / Xbox X / PS □): open the login-user
   dropdown (session focus never enters it)
 * Physical north face button (Switch X / Xbox Y / PS △): cycle the auto-start
-  timeout 5s → 10s → 30s → off → 5s. The value is saved as `Timeout=` in
+  timeout 15s → 30s → off → 5s → 10s → 15s. The value is saved as `Timeout=` in
   `/etc/armdeck-picker.conf` so it survives restarts.
 * Esc, keyboard B or gamepad Back: use the saved default, or the first Wayland
   session when no saved default exists (first X11 if no Wayland is installed)
 
-A 5-second auto-start countdown is shown above the footer and starts after the
-400 ms startup guard and the first presented frame. Any real keyboard,
-controller, mouse-motion, mouse-button, or touch input cancels it permanently
-for that run (the north config button re-arms it). Configure it with
-`Timeout=<seconds>` in `/etc/armdeck-picker.conf` or `TAIJI_PICKER_TIMEOUT`
-(0 disables). With no input it writes autologin for the saved default session
-(or the first Wayland/X11 session) and exits 0.
+A 15-second auto-start countdown (the default) is shown above the footer and
+starts after the 400 ms startup guard and the first presented frame. Any real
+keyboard, controller, mouse-motion, mouse-button, or touch input cancels it
+permanently for that run (the north config button re-arms it). Configure it
+with `Timeout=<seconds>` in `/etc/armdeck-picker.conf` or
+`TAIJI_PICKER_TIMEOUT` (0 disables). With no input it writes autologin for the
+saved default session (or the first Wayland/X11 session) and exits 0.
+
+If no desktop sessions are found, the picker shows an error screen and writes
+nothing. After the startup input guard any key, controller button, mouse click
+or touch input exits with status 2; without input it exits automatically after
+12 seconds (status 2). The startup guard also ignores held pointer/touch input
+so motion that began before the guard cannot trigger a click.
 
 On the next start the saved default session is preselected and scrolled into
 view. Setting `SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS=0` keeps SDL face
@@ -86,6 +94,13 @@ buttons in physical positions (bottom=A, right=B, left=X, top=Y).
 
 Configuration path override (testing)
 -------------------------------------
+
+`TAIJI_PICKER_CONF_DIR` replaces the `/etc` prefix for every config path:
+`User=` and `Timeout=` lookups (`<dir>/armdeck-picker.conf` and the legacy
+`<dir>/taiji/session-picker.conf`), `Timeout=` persistence, the saved default
+session, and the SDDM autologin drop-in. Host `/etc` files are not consulted
+when it is set; `TAIJI_PICKER_USER` and `TAIJI_PICKER_TIMEOUT` still override
+the config files.
 
 Diagnostics:
 
