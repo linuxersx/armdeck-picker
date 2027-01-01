@@ -79,7 +79,6 @@ static volatile sig_atomic_t g_signal_received;
 
 static lv_display_t *g_disp;
 static uint32_t *g_draw_buf;       /* logical LVGL frame */
-static uint32_t *g_phys_buf;       /* rotated frame sent to the display */
 static bool g_ui_built;
 static char *g_shot_path;
 static bool g_shot_saved;
@@ -535,6 +534,18 @@ static bool save_png_rgb(const char *path, const uint32_t *pixels, int w, int h)
     return true;
 }
 
+static bool save_screenshot_from_frame(void)
+{
+    if (!g_draw_buf || !g_shot_path) return false;
+    size_t size = (size_t)g_phys_w * (size_t)g_phys_h * sizeof(uint32_t);
+    uint32_t *phys = malloc(size);
+    if (!phys) return false;
+    rotate_frame(g_draw_buf, g_w, g_h, phys, g_phys_w, g_phys_h, g_rotation);
+    bool ok = save_png_rgb(g_shot_path, phys, g_phys_w, g_phys_h);
+    free(phys);
+    return ok;
+}
+
 static const char *orientation_name(SDL_DisplayOrientation o)
 {
     switch (o) {
@@ -651,22 +662,26 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
     (void)area;
     (void)px; /* direct mode renders into g_draw_buf at absolute coordinates */
     (void)disp;
-    /* LVGL only tells us that its logical frame changed. Scanout happens in
-     * present_frame() on every iteration, which is required by the KMSDRM
-     * backend: a single present during the first flush can happen before the
-     * GBM/DRM page flip is ready and leaves the primary plane black. */
+    /* LVGL only tells us that its logical frame changed. present_frame()
+     * uploads and presents only when this flag is set; the first few frames
+     * are still presented unconditionally as a KMSDRM warm-up because a
+     * single present during the first flush can happen before the GBM/DRM
+     * page flip is ready and leave the primary plane black. */
     if (g_draw_buf) g_present_dirty = true;
     lv_display_flush_ready(disp);
 }
 
 static void present_frame(void)
 {
-    if (!g_ren || !g_tex || !g_phys_buf) return;
+    if (!g_ren || !g_tex || !g_draw_buf) return;
+
+    /* Keep presenting the first few frames to let the KMSDRM page flip
+     * settle, then present only when LVGL actually rendered a new frame. */
+    bool warmup = g_present_frames < 3;
+    if (!g_present_dirty && !warmup) return;
 
     if (g_present_dirty) {
-        rotate_frame(g_draw_buf, g_w, g_h, g_phys_buf,
-                     g_phys_w, g_phys_h, g_rotation);
-        if (SDL_UpdateTexture(g_tex, NULL, g_phys_buf, g_phys_w * 4) != 0) {
+        if (SDL_UpdateTexture(g_tex, NULL, g_draw_buf, g_w * 4) != 0) {
             fprintf(stderr, "[armdeck-picker] SDL_UpdateTexture failed: %s\n",
                     SDL_GetError());
         }
@@ -675,11 +690,26 @@ static void present_frame(void)
     }
 
     /* Never leave an offscreen render target bound: KMSDRM scans out the
-     * default framebuffer only. */
+     * default framebuffer only.  The texture stays in logical orientation;
+     * SDL/GPU rotates it while presenting. */
     SDL_SetRenderTarget(g_ren, NULL);
     SDL_RenderSetViewport(g_ren, NULL);
     SDL_SetRenderDrawColor(g_ren, 0x0A, 0x0C, 0x12, 0xFF);
-    if (SDL_RenderClear(g_ren) != 0 || SDL_RenderCopy(g_ren, g_tex, NULL, NULL) != 0) {
+    SDL_Rect dst;
+    if (g_rotation == 90 || g_rotation == 270) {
+        dst.x = (g_phys_w - g_w) / 2;
+        dst.y = (g_phys_h - g_h) / 2;
+        dst.w = g_w;
+        dst.h = g_h;
+    } else {
+        dst.x = 0;
+        dst.y = 0;
+        dst.w = g_phys_w;
+        dst.h = g_phys_h;
+    }
+    if (SDL_RenderClear(g_ren) != 0 ||
+        SDL_RenderCopyEx(g_ren, g_tex, NULL, &dst, (double)g_rotation,
+                         NULL, SDL_FLIP_NONE) != 0) {
         if (!g_render_error_logged) {
             fprintf(stderr, "[armdeck-picker] render failed: %s\n", SDL_GetError());
             g_render_error_logged = true;
@@ -695,11 +725,11 @@ static void present_frame(void)
                 "[armdeck-picker] present frame=%lu target=%p output=%dx%d "
                 "texture=%dx%d rotation=%d\n",
                 g_present_frames, (void *)SDL_GetRenderTarget(g_ren),
-                ow, oh, g_phys_w, g_phys_h, g_rotation);
+                ow, oh, g_w, g_h, g_rotation);
     }
 
     if (g_shot_path && g_ui_built && g_phys_ready && !g_shot_saved) {
-        g_shot_saved = save_png_rgb(g_shot_path, g_phys_buf, g_phys_w, g_phys_h);
+        g_shot_saved = save_screenshot_from_frame();
     }
 }
 
@@ -784,7 +814,7 @@ static bool create_display_backend(SDL_Window *win)
     }
 
     g_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
-                              SDL_TEXTUREACCESS_STREAMING, g_phys_w, g_phys_h);
+                              SDL_TEXTUREACCESS_STREAMING, g_w, g_h);
     if (!g_tex) {
         fprintf(stderr, "[armdeck-picker] SDL_CreateTexture: %s\n", SDL_GetError());
         return false;
@@ -792,10 +822,8 @@ static bool create_display_backend(SDL_Window *win)
     SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_NONE);
 
     size_t draw_size = (size_t)g_w * (size_t)g_h * sizeof(uint32_t);
-    size_t phys_size = (size_t)g_phys_w * (size_t)g_phys_h * sizeof(uint32_t);
     g_draw_buf = calloc(1, draw_size);
-    g_phys_buf = calloc(1, phys_size);
-    if (!g_draw_buf || !g_phys_buf) return false;
+    if (!g_draw_buf) return false;
 
     lv_init();
     lv_tick_set_cb(sdl_ticks);
@@ -2897,7 +2925,6 @@ static void teardown(void)
     if (g_ren) SDL_DestroyRenderer(g_ren);
     if (g_win) SDL_DestroyWindow(g_win);
     free(g_draw_buf);
-    free(g_phys_buf);
     free(g_shot_path);
     free(g_rows);
     free(g_visible);
@@ -3159,7 +3186,7 @@ int main(int argc, char **argv)
         if (!g_running) break;
         poll_stick_repeat();
         lv_timer_handler();
-        present_frame(); /* every frame, not only on LVGL flush */
+        present_frame(); /* only dirty frames (plus startup KMSDRM warm-up) */
         update_countdown();
         SDL_Delay(16);
     }

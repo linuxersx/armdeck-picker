@@ -21,9 +21,14 @@ cp -a "$HERE/CMakeLists.txt" "$HERE/lv_conf.h" "$HERE/src" "$STAGE/"
 mkdir -p "$STAGE/packaging"
 cp -a "$HERE/packaging/systemd" "$STAGE/packaging/"
 
-# Bundled CJK font (OFL). The picker only needs this one asset.
+# Bundled CJK font (OFL). Prefer the picker-local subset (UI + GB2312 level 1
+# + desktop names) so the picker does not load the full 8 MiB TaijiCJK.ttf.
 mkdir -p "$STAGE/assets/fonts"
-cp -a "$ROOT/assets/fonts/TaijiCJK.ttf" "$STAGE/assets/fonts/"
+if [ -f "$HERE/assets/fonts/TaijiCJK.ttf" ]; then
+  cp -a "$HERE/assets/fonts/TaijiCJK.ttf" "$STAGE/assets/fonts/TaijiCJK.ttf"
+else
+  cp -a "$ROOT/assets/fonts/TaijiCJK.ttf" "$STAGE/assets/fonts/TaijiCJK.ttf"
+fi
 if [ -f "$ROOT/assets/fonts/OFL.txt" ]; then
   cp -a "$ROOT/assets/fonts/OFL.txt" "$STAGE/assets/fonts/"
 fi
